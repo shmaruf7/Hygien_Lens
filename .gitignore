@@ -1,0 +1,15 @@
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+.vercel
+.DS_Store
+# copied from node_modules at build time by scripts/copy-ort.mjs
+public/ort/
+# training artefacts
+training/runs/
+training/datasets/
+training/clean/
+training/__pycache__/
+*.pt
