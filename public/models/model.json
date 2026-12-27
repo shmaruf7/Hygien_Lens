@@ -1,0 +1,35 @@
+{
+  "name": "HygieneLens",
+  "arch": "YOLO26n",
+  "url": "/models/hygienelens.onnx",
+  "wasmUrl": "",
+  "format": "auto",
+  "inputSize": 640,
+  "stillSizes": [
+    640,
+    1280
+  ],
+  "precision": "FP32",
+  "classes": [
+    "gloves",
+    "hairnet",
+    "mask",
+    "no_gloves",
+    "no_hairnet",
+    "no_mask",
+    "person"
+  ],
+  "personClass": "person",
+  "defaults": {
+    "confidence": 0.25,
+    "iou": 0.45,
+    "rules": [
+      "hairnet",
+      "gloves"
+    ]
+  },
+  "smoothing": {
+    "window": 12,
+    "minHits": 7
+  }
+}

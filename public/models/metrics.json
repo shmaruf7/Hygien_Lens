@@ -1,0 +1,51 @@
+{
+  "map50": 0.7044,
+  "map50_95": 0.3278,
+  "precision": 0.7131,
+  "recall": 0.7326,
+  "confidence": 0.25,
+  "inputSizes": [
+    640
+  ],
+  "testType": "public-test",
+  "testSet": "1,519 public images, kept apart from the training pictures and their copies. Precision and recall at confidence 0.25.",
+  "modelSizeMB": 9.9,
+  "perClass": {
+    "gloves": {
+      "precision": 0.7239,
+      "recall": 0.613,
+      "map50": 0.6656,
+      "map50_95": 0.3457
+    },
+    "hairnet": {
+      "precision": 0.8662,
+      "recall": 0.9414,
+      "map50": 0.9267,
+      "map50_95": 0.5451
+    },
+    "mask": {
+      "precision": 0.63,
+      "recall": 0.7833,
+      "map50": 0.6767,
+      "map50_95": 0.2989
+    },
+    "no_gloves": {
+      "precision": 0.6945,
+      "recall": 0.6258,
+      "map50": 0.6353,
+      "map50_95": 0.2249
+    },
+    "no_hairnet": {
+      "precision": 0.8115,
+      "recall": 0.8115,
+      "map50": 0.8026,
+      "map50_95": 0.3641
+    },
+    "no_mask": {
+      "precision": 0.5529,
+      "recall": 0.6205,
+      "map50": 0.5196,
+      "map50_95": 0.1879
+    }
+  }
+}
