@@ -15,11 +15,11 @@ import {
   VideoIcon,
 } from "@/components/Icons";
 import { LogoMark } from "@/components/Logo";
-import { RULES, RULE_IDS, canonical, kindOf, ruleOf, KIND_COLOR, type RuleId } from "@/lib/classes";
+import { LOOSE_COLOR, RULES, RULE_IDS, canonical, displayName, kindOf, ruleOf, KIND_COLOR, type RuleId } from "@/lib/classes";
 import { ComplianceTracker, groupPeople, resolveConflicts, type TrackedPerson } from "@/lib/compliance";
 import { download, stamp, toCSV, type LogEntry } from "@/lib/csv";
 import { BASE_PATH, withBase } from "@/lib/paths";
-import type { BackendPref, Detection, ModelConfig } from "@/lib/types";
+import type { BackendPref, Box, Detection, ModelConfig } from "@/lib/types";
 import type { WorkerIn, WorkerOut } from "@/workers/detector.worker";
 
 type Mode = "webcam" | "image" | "video";
@@ -36,22 +36,20 @@ const DEFAULT_CONFIG: ModelConfig = {
   url: "/models/hygienelens.onnx",
   format: "auto",
   inputSize: 640,
-  classes: ["gloves", "hairnet", "mask", "no_gloves", "no_hairnet", "no_mask"],
+  classes: ["gloves", "hairnet", "mask", "no_gloves", "no_hairnet", "no_mask", "person", "chef_hat"],
   personClass: "person",
   defaults: { confidence: 0.5, iou: 0.45, rules: ["hairnet", "gloves"] },
   smoothing: { window: 12, minHits: 7 },
 };
 
-const ROW_ORDER = ["hairnet", "mask", "gloves", "no_hairnet", "no_mask", "no_gloves", "person"];
-const pretty = (c: string) => {
-  const s = c.replace(/_/g, " ");
-  return s.charAt(0).toUpperCase() + s.slice(1);
-};
+const ROW_ORDER = ["hairnet", "chef_hat", "mask", "gloves", "no_hairnet", "loose_hair", "no_mask", "no_gloves", "person"];
 const SIDE_COLOR = { ok: "#0F766E", violation: "#EA580C", person: "#9FB1AC", other: "#8B5CF6" };
+const LOOSE_SIDE_COLOR = "#DB2777";
 /** the worker keeps everything above this; the slider filters on the main thread (instant, no re-inference) */
 const WORKER_CONF = 0.1;
 /** with more items than this, the picture gets shorter labels */
 const CROWDED = 8;
+const hairOf = (c: ModelConfig) => (c.hair ? { url: withBase(c.hair.url), limit: c.hair.limit } : undefined);
 const ORT_PATH = process.env.NEXT_PUBLIC_ORT_WASM_PATH || undefined;
 const time = (d: Date) => d.toLocaleTimeString([], { hour12: false });
 
@@ -103,6 +101,9 @@ export default function Detector() {
   const [benching, setBenching] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [drag, setDrag] = useState(false);
+  /** the second model, which measures loose hair */
+  const [hairReady, setHairReady] = useState(false);
+  const [hairError, setHairError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const workerRef = useRef<Worker | null>(null);
@@ -150,15 +151,22 @@ export default function Detector() {
   const drawOverlay = useCallback((g: CanvasRenderingContext2D, w: number) => {
     const c = canvasRef.current!;
     const k = Math.max(1, w / Math.max(1, c.clientWidth || w));
+    const h = dimsRef.current.h;
     const font = `500 ${Math.round(12 * k)}px "JetBrains Mono", ui-monospace, monospace`;
     g.font = font;
     g.textBaseline = "top";
     const padX = 6 * k;
     const tagH = 19 * k;
 
-    const tag = (text: string, x: number, y: number, bg: string, fg = "#0E1B1A") => {
+    // Labels never cover each other: each takes the first free place around its box.
+    const taken: { x: number; y: number; w: number }[] = [];
+    const tag = (text: string, places: [number, number][], bg: string, fg = "#0E1B1A", optional = false) => {
       const tw = g.measureText(text).width + padX * 2;
-      const tx = Math.min(Math.max(0, x), w - tw);
+      const spots = places.map(([px, py]) => ({ x: Math.min(Math.max(0, px), w - tw), y: Math.min(Math.max(0, py), h - tagH), w: tw }));
+      const spot = spots.find((s) => !taken.some((t) => s.x < t.x + t.w && t.x < s.x + s.w && Math.abs(s.y - t.y) < tagH));
+      if (!spot && optional) return;
+      const { x: tx, y } = spot ?? spots[0];
+      taken.push({ x: tx, y, w: tw });
       g.fillStyle = bg;
       g.beginPath();
       g.roundRect(tx, y, tw, tagH, 4 * k);
@@ -168,10 +176,9 @@ export default function Detector() {
     };
 
     // people (person-class boxes are drawn dashed; inferred people only get a tag)
+    const personDrawn = labelsRef.current.includes("person");
     for (const p of peopleRef.current) {
       const bad = p.verdict === "violation";
-      const tagColor = bad ? "#FDBA74" : p.verdict === "compliant" ? "#5EEAD4" : "#D6E0DD";
-      const personDrawn = labelsRef.current.includes("person");
       if (personDrawn) {
         g.save();
         g.setLineDash([6 * k, 5 * k]);
@@ -180,9 +187,6 @@ export default function Detector() {
         g.strokeRect(p.box.x1, p.box.y1, p.box.x2 - p.box.x1, p.box.y2 - p.box.y1);
         g.restore();
       }
-      const text = p.label.replace("Staff ", "STAFF ");
-      const y = personDrawn ? p.box.y2 - tagH - 4 * k : Math.min(p.box.y2 + 4 * k, dimsRef.current.h - tagH);
-      tag(text, p.box.x1 + (personDrawn ? 4 * k : 0), y, "rgba(14,27,26,0.85)", tagColor);
     }
 
     // Boxes for rules that are switched off would only hide the ones that matter.
@@ -192,6 +196,7 @@ export default function Detector() {
     });
     // In a crowded picture the labels would cover the people, so only problems keep one.
     const crowded = items.length > CROWDED;
+    const labels: { text: string; box: Box; color: string; below?: boolean }[] = [];
     for (const d of items) {
       const kind = kindOf(d.label);
       const color = KIND_COLOR[kind];
@@ -206,9 +211,38 @@ export default function Detector() {
       g.beginPath();
       g.roundRect(d.x1, d.y1, bw, bh, 5 * k);
       g.stroke();
+      if (d.loose?.tooMuch && rulesRef.current.includes("loose")) {
+        const b = d.loose.box;
+        g.save();
+        g.fillStyle = "rgba(244,114,182,0.1)";
+        g.strokeStyle = LOOSE_COLOR;
+        g.setLineDash([4 * k, 3 * k]);
+        g.beginPath();
+        g.roundRect(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1, 5 * k);
+        g.fill();
+        g.stroke();
+        g.restore();
+        labels.push({ text: RULES.loose.eventLabel, box: b, color: LOOSE_COLOR, below: true });
+      }
       if (crowded && kind !== "violation") continue;
-      const ty = d.y1 - tagH - 3 * k < 0 ? d.y1 + 3 * k : d.y1 - tagH - 3 * k;
-      tag(crowded ? pretty(d.label) : `${d.label} ${d.score.toFixed(2)}`, d.x1, ty, color);
+      labels.push({ text: crowded ? displayName(d.label) : `${displayName(d.label)} ${d.score.toFixed(2)}`, box: d, color });
+    }
+    for (const { text, box, color, below } of labels) {
+      const gap = 3 * k;
+      const tw = g.measureText(text).width + padX * 2;
+      const up: [number, number][] = [[box.x1, box.y1 - tagH - gap], [box.x2 - tw, box.y1 - tagH - gap]];
+      const down: [number, number][] = [[box.x1, box.y2 + gap], [box.x2 - tw, box.y2 + gap]];
+      const beside: [number, number][] = [[box.x2 + gap, box.y1], [box.x1 - tw - gap, box.y1], [box.x1, box.y1 - 2 * (tagH + gap)]];
+      tag(text, below ? [...down, ...beside, ...up] : [...up, ...down, ...beside], color, undefined, crowded);
+    }
+    // Names go last, in whatever room is left. In a crowd only the letter is shown.
+    for (const p of peopleRef.current) {
+      const color = p.verdict === "violation" ? "#FDBA74" : p.verdict === "compliant" ? "#5EEAD4" : "#D6E0DD";
+      const { x1, y1, y2 } = p.box;
+      const places: [number, number][] = personDrawn
+        ? [[x1 + 4 * k, y2 - tagH - 4 * k], [x1 + 4 * k, y2 - 2 * tagH - 8 * k], [x1 + 4 * k, (y1 + y2) / 2]]
+        : [[x1, y2 + 4 * k], [x1, y2 + tagH + 8 * k]];
+      tag(crowded ? p.label.replace("Staff ", "") : p.label.replace("Staff ", "STAFF "), places, "rgba(14,27,26,0.85)", color, crowded);
     }
   }, []);
 
@@ -257,7 +291,10 @@ export default function Detector() {
         }
       }
       const counts: Record<string, number> = {};
-      for (const d of shown) counts[d.label] = (counts[d.label] ?? 0) + 1;
+      for (const d of shown) {
+        counts[d.label] = (counts[d.label] ?? 0) + 1;
+        if (d.loose?.tooMuch) counts.loose_hair = (counts.loose_hair ?? 0) + 1;
+      }
       setView({ counts, people: summary.people, compliant: summary.compliant, violating: summary.violating, unknown: summary.unknown, total: summary.total });
     },
     [addLog],
@@ -277,7 +314,7 @@ export default function Detector() {
     if (!img || !readyRef.current) return;
     const copy = await createImageBitmap(img);
     busyRef.current = true;
-    send({ type: "detect", id: ++reqRef.current, bitmap: copy, conf: Math.min(WORKER_CONF, confRef.current), iou: cfgRef.current.defaults.iou, sizes: cfgRef.current.stillSizes }, [copy]);
+    send({ type: "detect", id: ++reqRef.current, bitmap: copy, conf: Math.min(WORKER_CONF, confRef.current), iou: cfgRef.current.defaults.iou, sizes: cfgRef.current.stillSizes, hair: "all" }, [copy]);
   }, [send]);
 
   // ------------------------------------------------------------- worker
@@ -294,7 +331,7 @@ export default function Detector() {
         setModelName(file.name);
         const buffer = await file.arrayBuffer();
         send(
-          { type: "load", basePath: BASE_PATH, ortPath: ORT_PATH, buffer, fileName: file.name, classes: c.classes, inputSize: c.inputSize, format: c.format, backend },
+          { type: "load", basePath: BASE_PATH, ortPath: ORT_PATH, buffer, fileName: file.name, classes: c.classes, inputSize: c.inputSize, format: c.format, backend, hair: hairOf(c) },
           [buffer],
         );
       } else {
@@ -308,6 +345,7 @@ export default function Detector() {
           inputSize: c.inputSize,
           format: c.format,
           backend,
+          hair: hairOf(c),
         });
       }
     },
@@ -342,6 +380,10 @@ export default function Detector() {
             freshImageRef.current = true;
             void detectImage();
           }
+          break;
+        case "hair":
+          setHairError(m.ready ? null : (m.message ?? "unknown error"));
+          setHairReady(m.ready);
           break;
         case "missing":
           setModel({ status: "missing", url: m.url });
@@ -414,6 +456,7 @@ export default function Detector() {
         inputSize: c.inputSize,
         format: c.format,
         backend: "auto",
+        hair: hairOf(c),
       });
     })();
 
@@ -442,7 +485,7 @@ export default function Detector() {
       createImageBitmap(v)
         .then((bitmap) =>
           send(
-            { type: "detect", id: ++reqRef.current, bitmap, conf: Math.min(WORKER_CONF, confRef.current), iou: cfgRef.current.defaults.iou },
+            { type: "detect", id: ++reqRef.current, bitmap, conf: Math.min(WORKER_CONF, confRef.current), iou: cfgRef.current.defaults.iou, hair: rulesRef.current.includes("loose") ? "live" : undefined },
             [bitmap],
           ),
         )
@@ -705,11 +748,11 @@ export default function Detector() {
   // ------------------------------------------------------------- derived
   const labels = model.status === "ready" ? model.info.labels : cfg.classes.map(canonical);
   const classList = useMemo(() => {
-    const set = Array.from(new Set(labels));
+    const set = Array.from(new Set(hairReady ? [...labels, "loose_hair"] : labels));
     const rank = (c: string) => (ROW_ORDER.includes(c) ? ROW_ORDER.indexOf(c) : 50);
     return set.sort((a, b) => rank(a) - rank(b));
-  }, [labels]);
-  const ruleSupported = (r: RuleId) => labels.includes(RULES[r].ok) || labels.includes(RULES[r].violation);
+  }, [labels, hairReady]);
+  const ruleSupported = (r: RuleId) => (r === "loose" && hairReady) || labels.includes(RULES[r].violation) || RULES[r].ok.some((c) => labels.includes(c));
   const firstBad = view.people.find((p) => p.verdict === "violation");
   const unknownRules = RULE_IDS.filter((r) => view.people.some((p) => p.unknown.includes(r)));
   const perRule = RULE_IDS.map((r) => ({ r, n: log.filter((l) => l.kind === "violation" && l.rule === r).length }));
@@ -1060,8 +1103,8 @@ export default function Detector() {
             <div className="det-list">
               {classList.map((c) => (
                 <div key={c}>
-                  <span className="sw" style={{ background: SIDE_COLOR[kindOf(c)] }} />
-                  {pretty(c)}
+                  <span className="sw" style={{ background: c === "loose_hair" ? LOOSE_SIDE_COLOR : SIDE_COLOR[kindOf(c)] }} />
+                  {displayName(c)}
                   <span className="n">{view.counts[c] ?? 0}</span>
                 </div>
               ))}
@@ -1083,7 +1126,7 @@ export default function Detector() {
               </div>
               <p className="note">
                 {mode === "image"
-                  ? "A single image is judged as it is. Only a hairnet counts as hair covered: chef caps and other hats are flagged."
+                  ? "A single image is judged as it is. A hairnet or any chef hat counts as hair covered. A lot of hair hanging out of it is marked separately, in pink."
                   : `A violation is raised once it appears in ${cfg.smoothing.minHits} of the last ${cfg.smoothing.window} frames, so one-frame flicker never triggers an alert.`}
               </p>
               <label className="sound">
@@ -1205,7 +1248,8 @@ export default function Detector() {
               </p>
             )}
             {model.status === "error" && <p className="note warn">{model.message}</p>}
-            {model.status === "ready" && rules.some((r) => !ruleSupported(r)) && (
+            {hairError && <p className="note warn">Loose hair is not checked: its model could not be loaded ({hairError}).</p>}
+            {model.status === "ready" && !hairError && rules.some((r) => !ruleSupported(r)) && (
               <p className="note warn">This model has no classes for some selected rules.</p>
             )}
           </div>

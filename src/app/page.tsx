@@ -1,7 +1,7 @@
 import { site } from "../../site.config";
 import { ChartIcon, CheckIcon, GitHubIcon, LockIcon, VideoIcon } from "@/components/Icons";
 import { LogoMark } from "@/components/Logo";
-import { canonical, kindOf, KIND_COLOR } from "@/lib/classes";
+import { canonical, displayName, kindOf, KIND_COLOR } from "@/lib/classes";
 import { withBase } from "@/lib/paths";
 import { getMetrics, getModelConfig, getModelSizeMB } from "@/lib/siteData";
 import type { Metrics } from "@/lib/types";
@@ -14,7 +14,7 @@ const DETECTOR = withBase("/detector/");
 const pct = (v?: number) => (typeof v === "number" ? (v <= 1 ? v * 100 : v).toFixed(1) : null);
 const num = (v?: number) => (typeof v === "number" ? (v <= 1 ? v : v / 100).toFixed(2) : null);
 
-const ROW_ORDER = ["hairnet", "gloves", "mask", "no_hairnet", "no_gloves", "no_mask", "person"];
+const ROW_ORDER = ["hairnet", "chef_hat", "gloves", "mask", "no_hairnet", "no_gloves", "no_mask", "person"];
 
 function perClass(metrics: Metrics | null) {
   const out: Record<string, { precision?: number; recall?: number; map50?: number }> = {};
@@ -154,7 +154,7 @@ export default function Home() {
             </div>
             <h1>Food-safety compliance, checked frame by frame.</h1>
             <p className="hero-lede">
-              {site.name} detects gloves, hairnets and masks on kitchen staff from a webcam or CCTV still, using a YOLO
+              {site.name} detects hairnets, chef hats, gloves and masks on kitchen staff from a webcam or CCTV still, using a YOLO
               model that runs on your device. No server, no uploads.
             </p>
             <div className="hero-ctas">
@@ -262,7 +262,7 @@ export default function Home() {
                       <tr key={c}>
                         <td>
                           <span className="swatch" style={{ background: KIND_COLOR[kindOf(c)] }} />
-                          {c}
+                          {displayName(c)}
                         </td>
                         {cell(m?.precision)}
                         {cell(m?.recall)}
@@ -317,7 +317,8 @@ export default function Home() {
               <li>A research prototype, not a certified food-safety system. A person should confirm each alert.</li>
               <li>Small items such as gloves are hard to see from high CCTV angles, at low resolution or under motion blur.</li>
               <li>Crowded or overlapping staff can be merged or given each other&apos;s items.</li>
-              <li>Only a hairnet counts as hair covered. Chef caps and other hats are meant to be marked as no hairnet.</li>
+              <li>A hairnet or any chef hat counts as hair covered. Baseball caps and other hats do not. A plain cap can be mistaken for a chef hat.</li>
+              <li>Hair hanging out of a hairnet or hat is estimated from the picture. Hair that is tied back, behind the shoulders or in shadow can be missed.</li>
               <li>A rule with no visible evidence (for example, hands out of frame) counts as unknown, not as a violation.</li>
               <li>It has not been tested in a kitchen of its own yet, only on public pictures.</li>
               <li>Public datasets may not represent every kitchen, uniform colour, skin tone or lighting condition.</li>

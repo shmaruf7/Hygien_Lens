@@ -12,7 +12,7 @@ export const site = {
   demoVideo: "",
   siteUrl: "https://hygienelens.vercel.app",
   year: 2027,
-  version: "v0.3",
+  version: "v0.4",
   license: "AGPL-3.0",
   // Datasets the deployed model was trained on. CC BY needs this credit to stay visible.
   datasets: [
@@ -22,9 +22,14 @@ export const site = {
       license: "CC BY 4.0",
     },
     {
-      name: "Open Images V7 (about 1,000 photos of cooks and hats)",
+      name: "Open Images V7 (1,350 photos of cooks and hats)",
       url: "https://storage.googleapis.com/openimages/web/index.html",
       license: "CC BY 2.0",
+    },
+    {
+      name: "Hair model: MediaPipe selfie multiclass (Google)",
+      url: "https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Selfie-Multiclass",
+      license: "Apache 2.0",
     },
   ],
 } as const;

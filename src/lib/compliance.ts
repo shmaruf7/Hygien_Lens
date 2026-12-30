@@ -13,8 +13,11 @@
 //    `minHits` of the last `window` frames, and cleared once it falls below
 //    half of that. Single-frame flicker never reaches the alert or the log.
 // 4. Judge: a person is only "compliant" when every selected rule has positive
-//    evidence (e.g. a hairnet AND gloves were seen). Missing evidence is
+//    evidence (e.g. a hairnet or chef hat AND gloves were seen). Missing evidence is
 //    "unknown", never a pass and never a violation.
+//
+// Hair hanging out of a hairnet or chef hat is a rule of its own ("loose"). It is
+// measured on the covered head (see hair.ts) and travels with that detection.
 
 import { RULES, RULE_IDS, kindOf, ruleOf, type RuleId } from "./classes";
 import { contains, cx, cy, height, ioa, iou, union, width } from "./geometry";
@@ -37,12 +40,13 @@ const isHead = (d: Detection) => {
 const isHand = (d: Detection) => ruleOf(d.label) === "gloves";
 
 function statusOf(items: Detection[]): Record<RuleId, RuleStatus> {
-  const s = { hairnet: "unknown", gloves: "unknown", mask: "unknown" } as Record<RuleId, RuleStatus>;
+  const s = { hairnet: "unknown", loose: "unknown", gloves: "unknown", mask: "unknown" } as Record<RuleId, RuleStatus>;
   for (const d of items) {
     const r = ruleOf(d.label);
     if (!r) continue;
     if (kindOf(d.label) === "violation") s[r] = "violation";
     else if (s[r] !== "violation") s[r] = "ok";
+    if (d.loose && s.loose !== "violation") s.loose = d.loose.tooMuch ? "violation" : "ok";
   }
   return s;
 }
@@ -72,6 +76,10 @@ export function resolveConflicts(dets: Detection[]): Detection[] {
   );
 }
 
+/** In close-ups one person can get a second box around only the head and shoulders. */
+const isPartOf = (part: Box, whole: Box) =>
+  ioa(part, whole) > 0.9 && height(part) < 0.8 * height(whole) && Math.abs(part.y1 - whole.y1) < 0.05 * height(whole);
+
 export function groupPeople(dets: Detection[], usePersonClass: boolean, imgW: number, imgH: number): Person[] {
   if (!usePersonClass) return inferPeople(dets, imgW, imgH);
 
@@ -100,8 +108,9 @@ export function groupPeople(dets: Detection[], usePersonClass: boolean, imgW: nu
     else loose.push(d);
   }
   for (const p of people) p.status = statusOf(p.items);
+  const real = people.filter((p) => p.items.length || !people.some((o) => o !== p && isPartOf(p.box, o.box)));
   // An item whose person was missed still counts: fall back to the geometric rule for it.
-  return [...people, ...inferPeople(loose, imgW, imgH)];
+  return [...real, ...inferPeople(loose, imgW, imgH)];
 }
 
 /** Groups items into people without person boxes. */
@@ -297,6 +306,8 @@ export class ComplianceTracker {
         const active = rules.filter((r) => t.active.has(r));
         const unknown = rules.filter((r) => {
           if (t.active.has(r)) return false;
+          // Loose hair can only be measured once a cover is seen, which the hair cover rule already asks for.
+          if (r === "loose" && rules.includes("hairnet")) return false;
           const ok = count(t, r, "ok");
           return ok < okAt || ok <= count(t, r, "violation");
         });

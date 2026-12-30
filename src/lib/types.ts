@@ -11,6 +11,17 @@ export interface Detection extends Box {
   cls: number;
   /** canonical class name, e.g. "no_gloves" */
   label: string;
+  /** hairnet and chef hat only: hair hanging out of it. Missing when it was not measured. */
+  loose?: LooseHair;
+}
+
+export interface LooseHair {
+  /** area of the hair below the cover, in head widths squared */
+  amount: number;
+  /** more than the limit in model.json */
+  tooMuch: boolean;
+  /** where that hair is, in picture pixels */
+  box: Box;
 }
 
 export interface Letterbox {
@@ -45,6 +56,8 @@ export interface ModelConfig {
   personClass?: string | null;
   defaults: { confidence: number; iou: number; rules: string[] };
   smoothing: { window: number; minHits: number };
+  /** second model that measures hair hanging out of a hairnet or chef hat. Leave out to switch the check off. */
+  hair?: { url: string; /** amount that counts as too much, in head widths squared */ limit: number };
 }
 
 export interface Metrics {

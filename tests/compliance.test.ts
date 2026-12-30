@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { canonical, kindOf } from "../src/lib/classes";
 import { ComplianceTracker, groupPeople, resolveConflicts } from "../src/lib/compliance";
 import { toCSV } from "../src/lib/csv";
+import { HAIR_SIZE, hairCrop, measureLooseHair } from "../src/lib/hair";
 import { decode, letterboxParams, mergePasses } from "../src/lib/postprocess";
 import type { Detection } from "../src/lib/types";
 
@@ -25,6 +27,54 @@ describe("verdicts", () => {
   });
 });
 
+describe("hair cover", () => {
+  const CHEF_HAT = det("chef_hat", 100, 60, 160, 110);
+  const box = { x1: 90, y1: 110, x2: 170, y2: 200 };
+  const withHair = (tooMuch: boolean) => ({ ...HAIRNET, loose: { amount: tooMuch ? 0.8 : 0.02, tooMuch, box } });
+  it("accepts a hairnet or any chef hat", () => {
+    for (const d of [HAIRNET, CHEF_HAT]) expect(new ComplianceTracker(1, 1).update(people(d), ["hairnet"]).compliant).toBe(1);
+    for (const name of ["Chef Hat", "toque", "skull cap"]) expect(kindOf(canonical(name))).toBe("ok");
+  });
+  it("reads a hairnet and a chef hat on one head as one item", () => {
+    expect(mergePasses([CHEF_HAT, { ...HAIRNET, score: 0.5, y1: 62 }], 0.45)).toEqual([CHEF_HAT]);
+  });
+  it("marks a lot of loose hair on its own, not as a missing cover", () => {
+    const s = new ComplianceTracker(1, 1).update(people(withHair(true)), ["hairnet", "loose"]);
+    expect(s.people[0].active).toEqual(["loose"]);
+    expect(s.events.map((e) => e.rule)).toEqual(["loose"]);
+    expect(new ComplianceTracker(1, 1).update(people(withHair(false)), ["hairnet", "loose"]).compliant).toBe(1);
+  });
+  it("does not hold a person back when the hair was not measured", () => {
+    expect(new ComplianceTracker(1, 1).update(people(HAIRNET), ["hairnet", "loose"]).compliant).toBe(1);
+    expect(new ComplianceTracker(1, 1).update(people(HAIRNET), ["loose"]).unknown).toBe(1);
+  });
+});
+
+describe("loose hair measurement", () => {
+  const head = { x1: 300, y1: 200, x2: 400, y2: 300 };
+  const paint = (...boxes: { x1: number; y1: number; x2: number; y2: number }[]) => {
+    const { x, y, side } = hairCrop(head);
+    const m = new Uint8Array(HAIR_SIZE * HAIR_SIZE);
+    for (let i = 0; i < m.length; i++) {
+      const px = x + (((i % HAIR_SIZE) + 0.5) * side) / HAIR_SIZE;
+      const py = y + ((Math.floor(i / HAIR_SIZE) + 0.5) * side) / HAIR_SIZE;
+      if (boxes.some((b) => px > b.x1 && px < b.x2 && py > b.y1 && py < b.y2)) m[i] = 1;
+    }
+    return m;
+  };
+  const long = { x1: 300, y1: 290, x2: 330, y2: 415 };
+  it("adds up the hair below the cover in head widths", () => {
+    const r = measureLooseHair(paint(long), head, [], 1000, 1000);
+    expect(r.amount).toBeCloseTo(0.3, 1); // 30 × 100 px on a 100 px head
+    expect(r.box.y2).toBeCloseTo(415, -1);
+  });
+  it("ignores hair under the cover, hair of a neighbour and hair not joined to the head", () => {
+    expect(measureLooseHair(paint({ x1: 300, y1: 200, x2: 400, y2: 310 }), head, [], 1000, 1000).amount).toBe(0);
+    expect(measureLooseHair(paint(long), head, [{ x1: 290, y1: 301, x2: 340, y2: 380 }], 1000, 1000).amount).toBeLessThan(0.02);
+    expect(measureLooseHair(paint({ x1: 420, y1: 380, x2: 480, y2: 450 }), head, [], 1000, 1000).amount).toBe(0);
+  });
+});
+
 describe("people", () => {
   it("counts a person with nothing recognised on them as unknown", () => {
     const s = new ComplianceTracker(1, 1).update(groupPeople([det("person", 0, 0, 100, 300)], true, 1280, 720), ["hairnet"]);
@@ -35,6 +85,13 @@ describe("people", () => {
     const front = det("person", 100, 200, 250, 640);
     const g = groupPeople([back, front, det("no_hairnet", 150, 200, 200, 250), det("hairnet", 150, 60, 200, 100)], true, 1280, 720);
     expect(g.map((p) => p.status.hairnet)).toEqual(["ok", "violation"]);
+  });
+  it("drops an empty second box around the head and shoulders of one person", () => {
+    const whole = det("person", 90, 60, 260, 600);
+    const bust = det("person", 95, 62, 250, 300);
+    const behind = det("person", 200, 200, 255, 400);
+    const g = groupPeople([whole, bust, behind, det("hairnet", 150, 60, 200, 100)], true, 1280, 720);
+    expect(g.map((p) => p.box)).toEqual([whole, behind]);
   });
   it("still reports an item when its person was missed", () => {
     const g = groupPeople([det("person", 600, 100, 700, 500), NO_HAIRNET], true, 1280, 720);

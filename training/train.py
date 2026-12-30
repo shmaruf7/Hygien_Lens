@@ -4,9 +4,9 @@ Most source datasets labelled only one kind of item (e.g. masks). A bare hand
 in a masks-only picture is therefore not proof that "no_gloves" is absent, so
 the class loss ignores item groups that an image has no labels for.
 
-The model on the website was trained in three rounds on a CPU: 9 epochs at 416 px
-without people or collages, 7 at 576 px with both, then 4 at 576 px with the
-corrected hairnet labels and the photos of hats.
+The model on the website was trained in four rounds on a CPU: 9 epochs at 416 px
+without people or collages, 7 at 576 px with both, 4 at 576 px with the
+corrected hairnet labels and the photos of hats, then 4 more with chef hats as their own class.
 With a GPU, train longer:  python train.py --data clean --epochs 100 --imgsz 640 --device 0
 """
 import argparse
@@ -15,7 +15,7 @@ import torch
 from ultralytics import YOLO
 from ultralytics.utils import loss as L
 
-GROUP = [0, 1, 2, 0, 1, 2, 3]  # gloves, hairnet, mask, no_gloves, no_hairnet, no_mask, person
+GROUP = [0, 1, 2, 0, 1, 2, 3, 1]  # gloves, hairnet, mask, no_gloves, no_hairnet, no_mask, person, chef_hat
 
 class MaskedBCE(torch.nn.Module):
     mask = None

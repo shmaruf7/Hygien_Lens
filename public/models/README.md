@@ -6,6 +6,7 @@ The detector loads its model from this folder.
 | --- | --- |
 | `model.json` | Class names, input size and rule settings. The training notebook writes a new one. |
 | `hygienelens.onnx` | The exported model. See `MODEL_CARD.md`. |
+| `hair.onnx` | Finds hair, so loose hair can be measured. MediaPipe selfie multiclass segmenter by Google, Apache 2.0, converted to ONNX. `"hair"` in `model.json` holds its limit. |
 | `hygienelens-int8.onnx` | Optional INT8 model. Set `"wasmUrl"` in `model.json` to use it on the WASM (CPU) backend. |
 | `metrics.json` | Optional. Test-set metrics that the landing page shows. The notebook writes it. |
 

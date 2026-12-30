@@ -17,7 +17,8 @@
     "no_gloves",
     "no_hairnet",
     "no_mask",
-    "person"
+    "person",
+    "chef_hat"
   ],
   "personClass": "person",
   "defaults": {
@@ -25,11 +26,16 @@
     "iou": 0.45,
     "rules": [
       "hairnet",
+      "loose",
       "gloves"
     ]
   },
   "smoothing": {
     "window": 12,
     "minHits": 7
+  },
+  "hair": {
+    "url": "/models/hair.onnx",
+    "limit": 0.1
   }
 }

@@ -3,10 +3,13 @@
 // letterbox → tensor → onnxruntime-web (WebGPU, else WASM) → decode/NMS.
 
 import * as ort from "onnxruntime-web";
-import { canonical } from "../lib/classes";
+import { canonical, kindOf, ruleOf } from "../lib/classes";
+import { resolveConflicts } from "../lib/compliance";
+import { iou } from "../lib/geometry";
+import { HAIR_SIZE, MIN_HEAD, hairCrop, hairMask, measureLooseHair } from "../lib/hair";
 import { readOnnxMetadata } from "../lib/onnxMeta";
 import { decode, halfToFloat, letterboxParams, mergePasses, SMALL_ITEM, resolveFormat, rgbaToCHW } from "../lib/postprocess";
-import type { BackendPref, Detection, OutputFormat } from "../lib/types";
+import type { BackendPref, Box, Detection, LooseHair, OutputFormat } from "../lib/types";
 
 export type WorkerIn =
   | {
@@ -22,8 +25,18 @@ export type WorkerIn =
       inputSize: number;
       format: OutputFormat;
       backend: BackendPref;
+      hair?: { url: string; limit: number };
     }
-  | { type: "detect"; id: number; bitmap: ImageBitmap; conf: number; iou: number; sizes?: number[] }
+  | {
+      type: "detect";
+      id: number;
+      bitmap: ImageBitmap;
+      conf: number;
+      iou: number;
+      sizes?: number[];
+      /** measure loose hair: "all" heads (still image), or a few per frame and remember the rest (video) */
+      hair?: "all" | "live";
+    }
   | { type: "bench"; bitmap: ImageBitmap; runs: number };
 
 export type WorkerOut =
@@ -46,6 +59,7 @@ export type WorkerOut =
       fallbackReason?: string;
       fromMetadata: boolean;
     }
+  | { type: "hair"; ready: boolean; message?: string }
   | { type: "missing"; url: string }
   | { type: "error"; message: string; during: "load" | "detect" | "bench" }
   | { type: "result"; id: number; detections: Detection[]; inferMs: number; totalMs: number; width: number; height: number; inW: number; inH: number }
@@ -63,6 +77,22 @@ let outputDims: number[] = [];
 let input: Float32Array | null = null;
 let canvas: OffscreenCanvas | null = null;
 let c2d: OffscreenCanvasRenderingContext2D | null = null;
+
+let hairSession: ort.InferenceSession | null = null;
+let hairLimit = 0.1;
+let hairCtx: OffscreenCanvasRenderingContext2D | null = null;
+/** video: the last measurement of each head, found again by position */
+let remembered: { box: Box; loose: LooseHair; at: number }[] = [];
+/** video: how old a measurement may get before the head is measured again, and before it is forgotten */
+const REMEASURE_MS = 400;
+const FORGET_MS = 5000;
+/** video: rest between two measurements, so the picture stays smooth */
+const REST_MS = 250;
+let lastMeasured = 0;
+/** still images: most heads measured in one picture, largest first */
+const MAX_HEADS = 40;
+/** weaker detections are not worth the time */
+const MIN_COVER_SCORE = 0.2;
 
 async function fetchWithProgress(url: string): Promise<ArrayBuffer | null> {
   const res = await fetch(url);
@@ -132,6 +162,92 @@ async function createSession(buf: ArrayBuffer, ep: "webgpu" | "wasm") {
     graphOptimizationLevel: "all",
   });
   return s;
+}
+
+async function loadHair(hair: { url: string; limit: number }) {
+  hairLimit = hair.limit;
+  if (hairSession) return;
+  try {
+    const res = await fetch(hair.url);
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${hair.url}`);
+    // Small enough for WebAssembly, and it leaves the graphics card to the detector.
+    hairSession = await createSession(await res.arrayBuffer(), "wasm");
+    post({ type: "hair", ready: true });
+  } catch (e) {
+    post({ type: "hair", ready: false, message: (e as Error).message });
+  }
+}
+
+async function measure(bitmap: ImageBitmap, head: Box, others: Box[]): Promise<LooseHair> {
+  hairCtx ??= new OffscreenCanvas(HAIR_SIZE, HAIR_SIZE).getContext("2d", { willReadFrequently: true })!;
+  const g = hairCtx;
+  const { x, y, side } = hairCrop(head);
+  const k = HAIR_SIZE / side;
+  g.fillStyle = "rgb(114,114,114)";
+  g.fillRect(0, 0, HAIR_SIZE, HAIR_SIZE);
+  g.imageSmoothingQuality = "high";
+  // only the part inside the picture: some browsers mishandle a source rectangle that sticks out
+  const x1 = Math.max(0, x);
+  const y1 = Math.max(0, y);
+  const x2 = Math.min(bitmap.width, x + side);
+  const y2 = Math.min(bitmap.height, y + side);
+  g.drawImage(bitmap, x1, y1, x2 - x1, y2 - y1, (x1 - x) * k, (y1 - y) * k, (x2 - x1) * k, (y2 - y1) * k);
+  const rgba = g.getImageData(0, 0, HAIR_SIZE, HAIR_SIZE).data;
+  const rgb = new Float32Array(HAIR_SIZE * HAIR_SIZE * 3);
+  for (let i = 0, o = 0; i < rgba.length; i += 4) {
+    rgb[o++] = rgba[i] / 255;
+    rgb[o++] = rgba[i + 1] / 255;
+    rgb[o++] = rgba[i + 2] / 255;
+  }
+  const s = hairSession!;
+  const res = await s.run({ [s.inputNames[0]]: new ort.Tensor("float32", rgb, [1, HAIR_SIZE, HAIR_SIZE, 3]) });
+  const out = res[s.outputNames[0]];
+  const m = measureLooseHair(hairMask((await out.getData()) as Float32Array), head, others, bitmap.width, bitmap.height);
+  out.dispose?.();
+  return { ...m, tooMuch: m.amount > hairLimit };
+}
+
+/** Adds `loose` to the hairnets and chef hats in `dets`. */
+async function addLooseHair(bitmap: ImageBitmap, dets: Detection[], mode: "all" | "live") {
+  const heads = resolveConflicts(dets.filter((d) => ruleOf(d.label) === "hairnet" && d.score >= MIN_COVER_SCORE));
+  const covers = heads
+    .filter((d) => kindOf(d.label) === "ok" && Math.min(d.x2 - d.x1, d.y2 - d.y1) >= MIN_HEAD)
+    .sort((a, b) => (b.x2 - b.x1) * (b.y2 - b.y1) - (a.x2 - a.x1) * (a.y2 - a.y1));
+  const others = (d: Detection) => heads.filter((o) => o !== d);
+
+  if (mode === "all") {
+    for (const d of covers.slice(0, MAX_HEADS)) d.loose = await measure(bitmap, d, others(d));
+    return;
+  }
+
+  // Video: one head at a time, the one that has waited longest. The others keep their last result.
+  const now = performance.now();
+  remembered = remembered.filter((r) => now - r.at < FORGET_MS);
+  const free = new Set(remembered);
+  const known = covers.map((d) => {
+    let best: (typeof remembered)[number] | undefined;
+    for (const r of free) if (iou(r.box, d) > (best ? iou(best.box, d) : 0.3)) best = r;
+    if (best) {
+      free.delete(best);
+      const dx = (d.x1 + d.x2 - best.box.x1 - best.box.x2) / 2;
+      const dy = d.y2 - best.box.y2;
+      const b = best.loose.box;
+      best.loose = { ...best.loose, box: { x1: b.x1 + dx, y1: b.y1 + dy, x2: b.x2 + dx, y2: b.y2 + dy } };
+      best.box = { x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2 };
+      d.loose = best.loose;
+    }
+    return { d, r: best };
+  });
+  const next = known.sort((a, b) => (a.r?.at ?? 0) - (b.r?.at ?? 0))[0];
+  if (!next || now - lastMeasured < REST_MS || (next.r && now - next.r.at < REMEASURE_MS)) return;
+  const fresh = await measure(bitmap, next.d, others(next.d));
+  lastMeasured = performance.now();
+  // Averaged with the last result, so one bad frame does not decide.
+  if (next.r) fresh.amount = (fresh.amount + next.r.loose.amount) / 2;
+  fresh.tooMuch = fresh.amount > hairLimit;
+  next.d.loose = fresh;
+  remembered = remembered.filter((r) => r !== next.r);
+  remembered.push({ box: { x1: next.d.x1, y1: next.d.y1, x2: next.d.x2, y2: next.d.y2 }, loose: fresh, at: now });
 }
 
 async function load(msg: Extract<WorkerIn, { type: "load" }>) {
@@ -231,6 +347,9 @@ async function load(msg: Extract<WorkerIn, { type: "load" }>) {
     fallbackReason: msg.backend === "wasm" ? undefined : fallbackReason,
     fromMetadata: Boolean(meta.names?.length),
   });
+
+  // A model without hairnet or hat classes has no covered heads to measure.
+  if (msg.hair && labels.some((l) => ruleOf(l) === "hairnet" && kindOf(l) === "ok")) await loadHair(msg.hair);
 }
 
 // Messages are handled strictly one at a time: a session must never run twice at once.
@@ -266,8 +385,15 @@ async function handle(msg: WorkerIn) {
         inW = Math.max(inW, lb.inW);
         inH = Math.max(inH, lb.inH);
       }
-      msg.bitmap.close();
       const detections = sizes.length > 1 ? mergePasses(passes, msg.iou) : passes;
+      if (msg.hair !== "live") remembered = [];
+      if (hairSession && msg.hair) {
+        const t = performance.now();
+        // a failed measurement must not cost the user the detections themselves
+        await addLooseHair(msg.bitmap, detections, msg.hair).catch((e) => console.warn("[loose hair]", e));
+        inferMs += performance.now() - t;
+      }
+      msg.bitmap.close();
       post({ type: "result", id: msg.id, detections, inferMs, totalMs: performance.now() - t0, width, height, inW, inH });
     } else if (msg.type === "bench") {
       if (!session) return;

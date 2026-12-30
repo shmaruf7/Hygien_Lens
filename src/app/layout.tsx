@@ -13,7 +13,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(site.siteUrl),
   title: { default: `${site.name}: in-browser kitchen hygiene detection`, template: `%s · ${site.name}` },
   description:
-    "Detects gloves, hairnets and masks on kitchen staff from a webcam or image, using a YOLO model that runs entirely in your browser with ONNX Runtime Web. No server, no uploads.",
+    "Detects hairnets, chef hats, gloves and masks on kitchen staff from a webcam or image, using a YOLO model that runs entirely in your browser with ONNX Runtime Web. No server, no uploads.",
   authors: [{ name: site.author }],
   openGraph: {
     title: `${site.name}: food-safety compliance, checked frame by frame`,
